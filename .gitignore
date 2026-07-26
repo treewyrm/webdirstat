@@ -8,6 +8,10 @@ data/
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Claude Code local config — CLAUDE.md is tracked, everything else under .claude/ is not
+.claude/
+
 .env
 .env.*
 !.env.example
