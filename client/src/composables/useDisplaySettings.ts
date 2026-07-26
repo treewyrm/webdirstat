@@ -25,13 +25,30 @@ export interface DisplaySettings {
    * files never cross the wire; changing it re-seeds the map.
    */
   minSize: number;
+  /**
+   * Auto-fold on-screen-tiny children into the "+N smaller" remainder tile as you zoom
+   * (issue 0003 screen-budget folding, experimental, default off). When off, a directory
+   * shows all its children up to the fetch cap and the only "+N smaller" tile is the rare
+   * count-cap overflow; the folder-level fold is just what the user sets via `minSize`.
+   * When on, the map derives a per-directory threshold from the camera so every drawn tile
+   * stays at least ~MIN_TILE_PX and the remainder breaks apart on zoom.
+   */
+  screenBudget: boolean;
 }
 
 const KEY = "wds.display";
 const VERSION = 1;
 
 function defaults(): DisplaySettings {
-  return { version: VERSION, hoverFullPath: false, sizeUnits: "binary", shaded: false, colorMode: "type", minSize: 0 };
+  return {
+    version: VERSION,
+    hoverFullPath: false,
+    sizeUnits: "binary",
+    shaded: false,
+    colorMode: "type",
+    minSize: 0,
+    screenBudget: false,
+  };
 }
 
 function load(): DisplaySettings {

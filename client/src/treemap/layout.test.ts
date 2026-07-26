@@ -74,14 +74,15 @@ describe("layoutInto", () => {
     assert.ok(area(dir) > area(leaf), "the 200-byte dir tiles larger than the 100-byte file");
   });
 
-  test("an omitted tail becomes a remainder tile (id -1)", () => {
+  test("a remainder becomes one aggregate tile (id -1)", () => {
     const root = makeRoot({ id: 1, name: "root", kind: "directory", size: 350, childCount: 2 }, RECT);
     layoutInto(root, rows, { count: 5, bytes: 50 });
-    const tail = root.children!.find((c) => c.kind === "tail");
-    assert.ok(tail, "a tail tile is present");
-    assert.equal(tail!.id, -1);
-    assert.equal(tail!.size, 50);
-    assert.match(tail!.name, /\+5/);
+    const rem = root.children!.find((c) => c.kind === "remainder");
+    assert.ok(rem, "a remainder tile is present");
+    assert.equal(rem!.id, -1);
+    assert.equal(rem!.size, 50);
+    assert.equal(rem!.foldedParentId, 1, "points back at its parent for re-fetch");
+    assert.match(rem!.name, /\+5/);
   });
 
   test("a zero-area or zero-size directory lays out empty", () => {

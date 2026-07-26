@@ -34,15 +34,21 @@ not even log it (see the `onError` note in [index.ts](../server/src/index.ts)).
 
 ### Caps and folds (every read is bounded)
 
-No read can serialize an unbounded slice of the tree. Two independent, non-overlapping mechanisms:
+No read can serialize an unbounded slice of the tree. A directory read returns its children at or
+above `minSize`, largest first, capped at `limit`; **everything else collapses into one
+[`remainder`](../shared/src/types.ts) `{ count, bytes }`** (issue 0003) — the single "too small to
+draw individually" aggregate the client renders as one selectable tile.
 
-- **Count cap** — each request has a `limit` (server-clamped; defaults below). Children past the cap
-  are summarized in [`omittedTail`](../shared/src/types.ts#L30) `{ count, bytes }` so layout can
-  reserve a remainder tile.
-- **Size fold** (`minSize`, feature 0013) — direct **files** smaller than `minSize` bytes are folded
-  out *before* the cap into [`foldedSmall`](../shared/src/types.ts#L43) `{ count, bytes }`.
-  Directories are never folded. A folded file is removed before the cap applies, so it can never
-  also appear in `omittedTail` — the two buckets are disjoint.
+- **Size fold** (`minSize`) — direct children of **any kind** (files *and* directories) smaller than
+  `minSize` bytes are folded into the remainder rather than returned as rows. The client derives
+  `minSize` per directory from the camera, so a fold tile maps to a fixed on-screen size and breaks
+  apart on zoom. `minSize = 0` disables the fold.
+- **Count cap** — each request has a `limit` (server-clamped; defaults below). Any above-threshold
+  children past the cap join the same `remainder`. `childCount` always stays the true direct-child
+  total, so the client can tell how much a level folded/capped.
+
+(The type-rollup read, feature 0005, keeps its own separate `omittedTail` for extensions past its
+count cap — a different concern from the tree remainder.)
 
 ### Response compression (feature 0018)
 

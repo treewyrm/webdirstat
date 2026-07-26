@@ -13,15 +13,15 @@ const ROW_CAP = 50;
 
 /**
  * Size-sorted children of the focused directory; clicking a row selects it.
- * `omittedTail` is the map's remainder past its fetch cap (count + summed bytes),
- * plumbed through so the pane's "… X more" row reports it instead of dropping it.
+ * `mapRemainder` is the map's folded/capped remainder for this level (count + summed
+ * bytes), plumbed through so the pane's "… X more" row reports it instead of dropping it.
  * `rootId` + `basePath` (the focused directory's root-relative path) let each row read
  * and write the shared, path-keyed selection set (feature 0019).
  */
 const props = defineProps<{
   children: TreeChild[];
   totalSize: number;
-  omittedTail?: { count: number; bytes: number } | null;
+  mapRemainder?: { count: number; bytes: number } | null;
   rootId: string;
   basePath: string;
 }>();
@@ -60,14 +60,14 @@ function onRowClick(child: TreeChild, event: MouseEvent): void {
 const visibleChildren = computed(() => props.children.slice(0, ROW_CAP));
 
 /**
- * The single folded remainder: rows hidden by the cap plus the map's omitted tail.
+ * The single folded summary row: rows hidden by the list cap plus the map's remainder.
  * `null` when nothing is hidden, so the summary row is omitted entirely.
  */
 const remainder = computed(() => {
   const hidden = props.children.slice(ROW_CAP);
-  const count = hidden.length + (props.omittedTail?.count ?? 0);
+  const count = hidden.length + (props.mapRemainder?.count ?? 0);
   if (count === 0) return null;
-  const bytes = hidden.reduce((sum, c) => sum + c.size, 0) + (props.omittedTail?.bytes ?? 0);
+  const bytes = hidden.reduce((sum, c) => sum + c.size, 0) + (props.mapRemainder?.bytes ?? 0);
   return { count, bytes };
 });
 

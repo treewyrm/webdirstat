@@ -17,6 +17,11 @@ const { settings, reset } = useDisplaySettings();
       <span>Shaded (cushion) tiles</span>
     </label>
 
+    <label class="row toggle">
+      <input v-model="settings.screenBudget" type="checkbox" />
+      <span>Auto-fold tiny tiles into "+N smaller" (experimental)</span>
+    </label>
+
     <label class="row">
       <span>Tile color</span>
       <select v-model="settings.colorMode">

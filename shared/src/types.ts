@@ -27,20 +27,21 @@ export interface TreeChild {
   error?: string;
 }
 
-/** Aggregate of the children past a capped slice's `limit`, so layout can reserve a remainder. */
+/** Aggregate of extensions past a type-rollup's count cap (feature 0005). */
 export interface OmittedTail {
   count: number;
   bytes: number;
 }
 
 /**
- * Aggregate of the sub-threshold **files** folded out of a slice by a `minSize`
- * request (feature 0013, Model A). Same shape as {@link OmittedTail} but a distinct
- * concern — "below the size threshold" vs. "past the count cap" — and the two buckets
- * never overlap: a folded file is removed before the cap is applied, so it can never
- * also land in `omittedTail`. Directories are never folded (files only).
+ * The single sub-threshold remainder of a directory slice (issue 0003): every direct
+ * child *not* returned as its own row, aggregated into one bucket — those below the
+ * request's `minSize` (any kind, files *and* directories) plus any past the `limit`
+ * count cap. It is the honest "everything too small to draw individually" tile: one
+ * selectable aggregate that shrinks (relatively) and breaks apart as the camera lowers
+ * `minSize` on zoom. Unifies the former `omittedTail` + `foldedSmall` split.
  */
-export interface FoldedSmall {
+export interface Remainder {
   count: number;
   bytes: number;
 }
@@ -60,14 +61,12 @@ export interface TreeSlice {
     size: number;
     childCount: number;
   };
-  /** Direct children, largest first, capped at the request `limit`. */
+  /** Direct children at or above `minSize`, largest first, capped at the request `limit`. */
   children: TreeChild[];
-  /** Total direct children (may exceed `children.length` when capped). */
+  /** Total direct children (may exceed `children.length` when folded/capped). */
   childCount: number;
-  /** Present when the slice was capped: what was left off the tail. */
-  omittedTail?: OmittedTail;
-  /** Present when `minSize` folded sub-threshold files out of this slice. */
-  foldedSmall?: FoldedSmall;
+  /** The sub-threshold + capped remainder (issue 0003); absent when every child is a row. */
+  remainder?: Remainder;
 }
 
 // --- Batch tile query (POST /api/tree/batch) — the map-navigation fetch ---
@@ -84,9 +83,11 @@ export interface TreeBatchRequest {
   limit?: number;
   depth?: number;
   /**
-   * Fold direct files smaller than this many bytes into a single `foldedSmall`
-   * aggregate instead of returning them as rows (feature 0013). 0/absent = no fold.
-   * Applies at every level of a `depth > 1` spine.
+   * Fold direct children smaller than this many bytes (any kind — files *and*
+   * directories) into the single `remainder` aggregate instead of returning them as
+   * rows (issue 0003). 0/absent = no fold. The client derives this per directory from
+   * the camera so a fold tile maps to a fixed on-screen size. Applies at every level
+   * of a `depth > 1` spine.
    */
   minSize?: number;
 }
@@ -101,9 +102,8 @@ export interface TreeBatchQuery {
 export interface TreeBatchNode {
   children: TreeChild[];
   childCount: number;
-  omittedTail?: OmittedTail;
-  /** Present when the request's `minSize` folded sub-threshold files out of this directory. */
-  foldedSmall?: FoldedSmall;
+  /** The sub-threshold + capped remainder (issue 0003); absent when every child is a row. */
+  remainder?: Remainder;
 }
 
 /** The resolved anchor node for a request (so path-anchored fly-tos learn their id). */

@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { select } from "d3-selection";
 import { zoom, zoomIdentity, type D3ZoomEvent, type ZoomBehavior, type ZoomTransform } from "d3-zoom";
-import type { TreeChild, TreeSlice } from "@webdirstat/shared";
+import type { TreeBatchNode, TreeChild, TreeSlice } from "@webdirstat/shared";
 import { fetchTreeBatch } from "../api";
 import { type AgeBounds } from "../utils/color";
 import { useDisplaySettings } from "../composables/useDisplaySettings";
@@ -39,7 +39,7 @@ const emit = defineEmits<{
       chain: Array<{ id: number; name: string; path: string }>;
       children: TreeChild[];
       size: number;
-      omittedTail?: { count: number; bytes: number };
+      remainder?: { count: number; bytes: number };
     },
   ];
   hover: [WorldNode | null];
@@ -65,12 +65,22 @@ const targetMode = () => props.targetMode ?? "files";
 const FILES_MARQUEE_CAP = 500;
 
 // LOD + interaction tuning.
-const EXPAND_PX = 24; // min on-screen size before a directory shows its interior
+// One budget constant (issue 0003): a tile smaller than this on either side isn't worth
+// its own rectangle. It gates both directory expansion *and* the camera-derived fold
+// threshold, so every individually-drawn tile is at least ~this big on screen and the
+// live tile count is bounded by canvasArea / MIN_TILE_PX^2.
+const MIN_TILE_PX = 16;
 const PLAN_DEBOUNCE = 120;
 const FLY_MS = 450;
 const FLY_COVER = 1.03; // descend fills the viewport with the target (folder ⊇ viewport) so it becomes the current folder
 const SPINE_DEPTH = 3;
-const BATCH_LIMIT = 200;
+// Hard per-level row cap (server MAX_LIMIT). The camera-derived minSize normally folds a
+// directory well under this; the cap only bites one with >1000 above-threshold children
+// (a screenful of medium tiles), whose surplus still falls into the remainder.
+const BATCH_LIMIT = 1000;
+// Refetch a loaded directory only when the camera wants detail at least this many times
+// finer than it was last fetched at — hysteresis, so a small zoom never re-lays-out.
+const REFETCH_RATIO = 2;
 const LOAD_CAP = 600;
 const MAX_BATCH_REQUESTS = 64; // server rejects a batch with more requests than this (POST /api/tree/batch)
 
@@ -93,10 +103,14 @@ let ageMin = Infinity;
 let ageMax = -Infinity;
 
 const pending = new Set<number>();
-// Directories the user explicitly unfolded (feature 0013): fetched with minSize 0
-// so their sub-threshold files show individually, overriding the global fold. Reset
-// on reseed (a new generation invalidates the ids). Empty while folding is off.
+// Directories the user explicitly revealed by clicking their remainder tile (issue
+// 0003): fetched at minSize 0 so every child shows, overriding the camera-derived fold.
+// Reset on reseed (a new generation invalidates the ids).
 const unfolded = new Set<number>();
+// The minSize each loaded directory was last fetched at (issue 0003). Drives the refine
+// decision: re-fetch a directory only when the camera now wants detail REFETCH_RATIO x
+// finer than this. Cleared on reseed; an entry is dropped when its interior is evicted.
+const fetchedMinSize = new Map<number, number>();
 let fetchController: AbortController | null = null;
 let planTimer: ReturnType<typeof setTimeout> | null = null;
 let drawScheduled = false;
@@ -171,6 +185,10 @@ function onKey(event: KeyboardEvent): void {
 // Reseed whenever the root slice identity changes (new root or new generation).
 watch(() => props.seed, reseed);
 
+// Toggling screen-budget folding (issue 0003) changes the per-directory fold threshold,
+// so re-lay-out from the seed and re-plan tiles under the new mode (camera is retained).
+watch(() => settings.screenBudget, reseed);
+
 // Flat/Shaded is a pure rendering-layer change — just repaint, no refetch/relayout.
 watch(() => settings.shaded, scheduleDraw);
 
@@ -242,6 +260,7 @@ function reseed(): void {
   fetchController?.abort();
   pending.clear();
   unfolded.clear();
+  fetchedMinSize.clear();
   // Same root+generation means the directory framing is identical (only interiors
   // re-fold, feature 0013), so retain the camera instead of snapping to identity and
   // throwing away the user's zoom. A real new root/generation resets the view.
@@ -256,7 +275,10 @@ function reseed(): void {
   emit("agebounds", null);
   if (!wrapperRef.value || cw === 0) measure();
   worldRoot = makeRoot(props.seed.node, { x0: 0, y0: 0, x1: cw || 1, y1: ch || 1 }, props.basePath ?? "");
-  layoutInto(worldRoot, props.seed.children, props.seed.omittedTail, props.seed.foldedSmall, settings.minSize);
+  layoutInto(worldRoot, props.seed.children, props.seed.remainder);
+  // App fetches the seed at the user's global fold floor (App.vue), so that's the
+  // detail the root currently holds; the settle planner refines it if the camera wants finer.
+  fetchedMinSize.set(worldRoot.id, settings.minSize);
   noteAgeBounds(props.seed.children);
   index = indexById(worldRoot);
   // Re-apply the transform (retained or reset) so d3-zoom's internal state matches.
@@ -332,7 +354,7 @@ function screenRect(node: WorldNode): { x: number; y: number; w: number; h: numb
  * the list→map highlight (feature 0012) rather than a DOM layer.
  */
 function drawSelectionWash(ctx: CanvasRenderingContext2D, node: WorldNode, underMark: boolean): void {
-  const marked = underMark || (node.kind !== "tail" && node.kind !== "small" && markedPaths.has(node.path));
+  const marked = underMark || (node.kind !== "remainder" && markedPaths.has(node.path));
   if (marked) {
     const rect = screenRect(node);
     if (rect && rect.w >= 1 && rect.h >= 1) {
@@ -421,7 +443,7 @@ function drawNode(ctx: CanvasRenderingContext2D, node: WorldNode): void {
   if (w < 0.4 || h < 0.4) return;
 
   const expandable = node.kind === "directory" && node.childCount > 0;
-  const bigEnough = w > EXPAND_PX && h > EXPAND_PX;
+  const bigEnough = w > MIN_TILE_PX && h > MIN_TILE_PX;
 
   if (expandable && bigEnough) {
     node.touched = frame;
@@ -454,8 +476,48 @@ function schedulePlan(): void {
   }, PLAN_DEBOUNCE);
 }
 
-/** Collects visible, big-enough, unloaded directories and fetches them in one batch. */
-function collectNeeded(node: WorldNode, out: number[]): void {
+/** World-space area of a node (fixed world units). */
+function worldAreaOf(node: WorldNode): number {
+  return (node.x1 - node.x0) * (node.y1 - node.y0);
+}
+
+/**
+ * The byte threshold at which a child of `node` fills ~MIN_TILE_PX^2 on screen under
+ * the current camera (issue 0003). A child of `b` bytes covers `screenArea x b/node.size`
+ * px, so `b >= node.size x MIN_TILE_PX^2 / screenArea` is the fold cutoff; everything
+ * below it belongs in the remainder. Shrinks as zoom grows `screenArea`, so more
+ * children cross the threshold and the remainder breaks apart.
+ */
+function cameraMinSize(node: WorldNode): number {
+  const areaPx = worldAreaOf(node) * transform.k * transform.k;
+  if (areaPx <= 0 || node.size <= 0) return 0;
+  return (node.size * MIN_TILE_PX * MIN_TILE_PX) / areaPx;
+}
+
+/**
+ * The minSize to fetch a directory with: 0 if the user force-revealed it (clicked its
+ * remainder), else the global fold setting (feature 0013) — raised to the camera-derived
+ * threshold only when screen-budget folding is on (issue 0003, default off). With it off
+ * the threshold is camera-independent, so no "+N smaller" tile appears from zoom.
+ */
+function minSizeFor(node: WorldNode): number {
+  if (unfolded.has(node.id)) return 0;
+  if (!settings.screenBudget) return settings.minSize;
+  return Math.max(settings.minSize, cameraMinSize(node));
+}
+
+interface FetchNeed {
+  id: number;
+  minSize: number;
+}
+
+/**
+ * Collects the directories to (re)fetch this frame (issue 0003): visible, big-enough
+ * directories whose interior is either unloaded, or loaded-but-too-coarse — it still
+ * has a folded remainder and the camera now wants detail REFETCH_RATIO x finer than it
+ * was last fetched at. Each need carries the minSize to fetch it with.
+ */
+function collectNeeded(node: WorldNode, out: FetchNeed[]): void {
   const { k, x, y } = transform;
   const sx0 = k * node.x0 + x;
   const sy0 = k * node.y0 + y;
@@ -464,46 +526,52 @@ function collectNeeded(node: WorldNode, out: number[]): void {
   if (sx0 + w < 0 || sy0 + h < 0 || sx0 > cw || sy0 > ch) return;
 
   const expandable = node.kind === "directory" && node.childCount > 0;
-  if (expandable && w > EXPAND_PX && h > EXPAND_PX) {
-    if (node.children === null) {
-      if (!pending.has(node.id)) out.push(node.id);
-      return; // its (unfetched) interior can't be walked further
-    }
-    for (const child of node.children) collectNeeded(child, out);
-  }
-}
+  if (!(expandable && w > MIN_TILE_PX && h > MIN_TILE_PX)) return;
 
-/** The fold threshold to fetch a directory with: 0 for one the user explicitly unfolded, else the global setting. */
-function minSizeFor(id: number): number {
-  return unfolded.has(id) ? 0 : settings.minSize;
+  const want = minSizeFor(node);
+  if (node.children === null) {
+    if (!pending.has(node.id)) out.push({ id: node.id, minSize: want });
+    return; // its (unfetched) interior can't be walked further
+  }
+  // Loaded: refine only if there's a remainder to split and the camera wants meaningfully
+  // finer detail than last time (hysteresis). The old tiles keep drawing until the finer
+  // response swaps in, so no shimmer. Skip descending — the interior is about to be
+  // replaced, so its current children's fetches would be stale.
+  const had = fetchedMinSize.get(node.id) ?? Infinity;
+  if (node.remainder && want < had / REFETCH_RATIO) {
+    if (!pending.has(node.id)) out.push({ id: node.id, minSize: want });
+    return;
+  }
+  for (const child of node.children) collectNeeded(child, out);
 }
 
 async function planFetches(): Promise<void> {
   if (!worldRoot) return;
   evictIfNeeded();
-  const needed: number[] = [];
+  const needed: FetchNeed[] = [];
   collectNeeded(worldRoot, needed);
   if (needed.length === 0) return;
 
   fetchController?.abort();
   const controller = new AbortController();
   fetchController = controller;
-  for (const id of needed) pending.add(id);
+  for (const need of needed) pending.add(need.id);
 
   try {
     // The server caps a batch at MAX_BATCH_REQUESTS directories, so a dense frame is
     // split across parallel requests (all under the one abort controller).
     const responses = await Promise.all(
-      chunk(needed, MAX_BATCH_REQUESTS).map((ids) =>
+      chunk(needed, MAX_BATCH_REQUESTS).map((group) =>
         fetchTreeBatch(
           props.rootId,
           props.seed.generation,
-          ids.map((id) => ({ parentId: id, limit: BATCH_LIMIT, minSize: minSizeFor(id) })),
+          group.map((need) => ({ parentId: need.id, limit: BATCH_LIMIT, minSize: need.minSize })),
           controller.signal,
         ),
       ),
     );
-    for (const response of responses) applyBatch(response.nodes);
+    const want = new Map(needed.map((need) => [need.id, need.minSize]));
+    for (const response of responses) applyLevel(response.nodes, want);
   } catch (error) {
     if (controller.signal.aborted) return; // superseded by a newer camera frame
     if (error instanceof Error && /410|Gone/.test(error.message)) {
@@ -512,20 +580,36 @@ async function planFetches(): Promise<void> {
     }
     console.error(error);
   } finally {
-    for (const id of needed) pending.delete(id);
+    for (const need of needed) pending.delete(need.id);
     if (fetchController === controller) fetchController = null;
   }
   scheduleDraw();
   schedulePlan();
 }
 
-/** Applies a batch response, laying out newly-fetched directories level by level. */
-function applyBatch(
-  nodes: Record<
-    string,
-    { children: TreeChild[]; childCount: number; omittedTail?: { count: number; bytes: number }; foldedSmall?: { count: number; bytes: number } }
-  >,
-): void {
+/**
+ * Applies a frontier (depth-1) batch: lays out each returned directory, overwriting a
+ * previously-loaded interior when refining (issue 0003). Records the minSize each was
+ * fetched at, the baseline the next frame's refine decision reads.
+ */
+function applyLevel(nodes: Record<string, TreeBatchNode>, want: Map<number, number>): void {
+  for (const [idStr, entry] of Object.entries(nodes)) {
+    const id = Number(idStr);
+    const node = index.get(id);
+    if (!node) continue;
+    layoutInto(node, entry.children, entry.remainder);
+    noteAgeBounds(entry.children);
+    fetchedMinSize.set(id, want.get(id) ?? 0);
+  }
+  index = indexById(worldRoot!);
+}
+
+/**
+ * Applies a subtree-spine (depth > 1) batch, laying out unloaded directories level by
+ * level (a child lays out only once its parent has). Spines are fetched fully
+ * (minSize 0), so 0 is recorded as their detail. Used by fly-to prefetch + search reveal.
+ */
+function applySpine(nodes: Record<string, TreeBatchNode>): void {
   let changed = true;
   let passes = 0;
   while (changed && passes++ < SPINE_DEPTH + 2) {
@@ -534,8 +618,9 @@ function applyBatch(
       const id = Number(idStr);
       const node = index.get(id);
       if (node && node.children === null) {
-        layoutInto(node, entry.children, entry.omittedTail, entry.foldedSmall, minSizeFor(id));
+        layoutInto(node, entry.children, entry.remainder);
         noteAgeBounds(entry.children);
+        fetchedMinSize.set(id, 0);
         changed = true;
       }
     }
@@ -555,6 +640,7 @@ function evictIfNeeded(): void {
   for (const node of toDrop) {
     if (node.touched === frame) continue; // keep what's on screen right now
     node.children = null;
+    fetchedMinSize.delete(node.id); // recompute detail when it's re-fetched
   }
   index = indexById(worldRoot!);
 }
@@ -568,8 +654,8 @@ function hitTest(worldX: number, worldY: number): WorldNode | null {
     const expanded =
       node.kind === "directory" &&
       node.children &&
-      transform.k * (node.x1 - node.x0) > EXPAND_PX &&
-      transform.k * (node.y1 - node.y0) > EXPAND_PX;
+      transform.k * (node.x1 - node.x0) > MIN_TILE_PX &&
+      transform.k * (node.y1 - node.y0) > MIN_TILE_PX;
     if (!expanded || !node.children) return node;
     const child = node.children.find((c) => worldX >= c.x0 && worldX < c.x1 && worldY >= c.y0 && worldY < c.y1);
     if (!child) return node;
@@ -595,8 +681,8 @@ function chainAtEvent(event: MouseEvent): WorldNode[] {
     const expanded =
       node.kind === "directory" &&
       node.children &&
-      transform.k * (node.x1 - node.x0) > EXPAND_PX &&
-      transform.k * (node.y1 - node.y0) > EXPAND_PX;
+      transform.k * (node.x1 - node.x0) > MIN_TILE_PX &&
+      transform.k * (node.y1 - node.y0) > MIN_TILE_PX;
     if (!expanded || !node.children) return chain;
     const child = node.children.find((c) => worldX >= c.x0 && worldX < c.x1 && worldY >= c.y0 && worldY < c.y1);
     if (!child) return chain;
@@ -629,11 +715,11 @@ function onClick(event: MouseEvent): void {
   const chain = chainAtEvent(event);
   const node = chain.at(-1);
   if (!node) return;
-  if (node.kind === "small") {
+  // Clicking the remainder aggregate force-reveals the directory it folds (issue 0003).
+  if (node.kind === "remainder") {
     unfold(node);
     return;
   }
-  if (node.kind === "tail") return;
   if (event.shiftKey) {
     const dir = enclosingDir(chain);
     if (dir && dir.depth > 0) emit("scope", dir.path);
@@ -792,19 +878,19 @@ function commitMarquee(): void {
 }
 
 /**
- * Reveal the files a "small" tile folded (feature 0013, Model A). The fold is
- * server-side and camera-independent, so unfolding means re-fetching the containing
- * directory with `minSize: 0`; marking it `unfolded` keeps the settle planner from
- * re-folding it on the next camera frame. Drop the stale interior and let the planner
- * refetch it.
+ * Force-reveal the children a remainder tile folds (issue 0003): re-fetch its directory
+ * at `minSize: 0` so every child shows individually, past the camera-derived threshold.
+ * Marking it `unfolded` pins that override so the settle planner won't re-fold it on the
+ * next frame. Drop the stale interior and let the planner refetch it.
  */
-function unfold(smallTile: WorldNode): void {
-  const parentId = smallTile.foldedParentId;
+function unfold(remainderTile: WorldNode): void {
+  const parentId = remainderTile.foldedParentId;
   if (parentId == null) return;
   const parent = index.get(parentId);
   if (!parent) return;
   unfolded.add(parentId);
   parent.children = null;
+  fetchedMinSize.delete(parentId);
   index = indexById(worldRoot!);
   void planFetches();
 }
@@ -838,9 +924,9 @@ async function prefetchSpine(node: WorldNode): Promise<void> {
   if (node.children !== null && node.children.every((c) => c.children !== null || c.kind !== "directory")) return;
   try {
     const response = await fetchTreeBatch(props.rootId, props.seed.generation, [
-      { parentId: node.id, depth: SPINE_DEPTH, limit: BATCH_LIMIT, minSize: minSizeFor(node.id) },
+      { parentId: node.id, depth: SPINE_DEPTH, limit: BATCH_LIMIT, minSize: 0 },
     ]);
-    applyBatch(response.nodes);
+    applySpine(response.nodes);
     scheduleDraw();
   } catch {
     // best-effort; the settle planner will fill in tiles anyway
@@ -867,7 +953,7 @@ function flyToPath(path: string): void {
   if (!worldRoot) return;
   let node: WorldNode = worldRoot;
   for (const segment of debaseSegs(path)) {
-    const child = node.children?.find((c) => c.kind !== "tail" && c.kind !== "small" && c.name === segment);
+    const child = node.children?.find((c) => c.kind !== "remainder" && c.name === segment);
     if (!child) break;
     node = child;
   }
@@ -909,10 +995,11 @@ async function revealPath(filePath: string): Promise<void> {
       return;
     }
     try {
+      // minSize 0 so the target file is materialized even when it's below the camera fold.
       const response = await fetchTreeBatch(props.rootId, props.seed.generation, [
-        { parentId: node.id, depth: 1, limit: BATCH_LIMIT, minSize: minSizeFor(node.id) },
+        { parentId: node.id, depth: 1, limit: BATCH_LIMIT, minSize: 0 },
       ]);
-      applyBatch(response.nodes);
+      applySpine(response.nodes);
     } catch {
       flyTo(node); // best-effort: land as deep as we got
       return;
@@ -945,13 +1032,12 @@ function emitFocus(): void {
   }
   const focusNode = chain[chain.length - 1]!;
   const children: TreeChild[] = (focusNode.children ?? [])
-    // Synthetic aggregate tiles ("tail", "small") aren't real children — keep them
-    // out of the file-list pane.
-    .filter((c) => c.kind !== "tail" && c.kind !== "small")
+    // The synthetic remainder tile isn't a real child — keep it out of the file-list pane.
+    .filter((c) => c.kind !== "remainder")
     .map((c) => ({
       id: c.id,
       name: c.name,
-      kind: c.kind === "tail" || c.kind === "small" ? "other" : c.kind,
+      kind: c.kind === "remainder" ? "other" : c.kind,
       size: c.size,
       childCount: c.childCount,
       ...(c.ext != null ? { ext: c.ext } : {}),
@@ -961,9 +1047,9 @@ function emitFocus(): void {
     chain: chain.map((c) => ({ id: c.id, name: c.name, path: c.path })),
     children,
     size: focusNode.size,
-    // The remainder past this level's fetch cap — plumbed so the list pane can report
-    // it in its "… X more" summary row instead of silently dropping it (feature 0015).
-    ...(focusNode.omittedTail ? { omittedTail: focusNode.omittedTail } : {}),
+    // The folded/capped remainder for this level — plumbed so the list pane reports it
+    // in its "… X more" summary row instead of silently dropping it (feature 0015).
+    ...(focusNode.remainder ? { remainder: focusNode.remainder } : {}),
   });
 }
 </script>

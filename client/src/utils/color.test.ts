@@ -8,7 +8,7 @@ import {
   colorFor,
   colorForExt,
   fillFor,
-  SMALL_TILE_COLOR,
+  REMAINDER_TILE_COLOR,
 } from "./color";
 
 const HEX = /^#[0-9a-f]{6}$/i;
@@ -33,7 +33,7 @@ describe("colorFor", () => {
     assert.equal(colorFor({ kind: "directory", name: "src" }), "#3a3f4b");
     assert.equal(colorFor({ kind: "symlink", name: "link" }), "#6b6f7a");
     assert.equal(colorFor({ kind: "other", name: "dev" }), "#4a4e58");
-    assert.equal(colorFor({ kind: "small", name: "fold" }), SMALL_TILE_COLOR);
+    assert.equal(colorFor({ kind: "remainder", name: "fold" }), REMAINDER_TILE_COLOR);
   });
 
   test("errored nodes get the error tone regardless of kind", () => {

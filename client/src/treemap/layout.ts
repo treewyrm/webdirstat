@@ -1,6 +1,5 @@
 import { hierarchy, treemap, treemapSquarify } from "d3-hierarchy";
-import type { FoldedSmall, NodeKind, OmittedTail, TreeChild } from "@webdirstat/shared";
-import { formatBytes } from "../utils/format";
+import type { NodeKind, Remainder, TreeChild } from "@webdirstat/shared";
 
 /**
  * One node in the lazily-laid-out world tree. Coordinates are in a fixed "world"
@@ -11,12 +10,12 @@ export interface WorldNode {
   id: number;
   name: string;
   /**
-   * Synthetic tile kinds beyond the real filesystem ones: "tail" is the remainder
-   * for children past the slice cap; "small" is the fold of sub-threshold files
-   * (feature 0013), whose `foldedParentId` points at the directory to re-fetch
-   * unfolded on click.
+   * Synthetic tile kind beyond the real filesystem ones: "remainder" is the single
+   * sub-threshold + capped aggregate for a directory (issue 0003), whose
+   * `foldedParentId` points at the directory to re-fetch at a finer `minSize` when the
+   * camera zooms in (or on click) so it breaks apart.
    */
-  kind: NodeKind | "tail" | "small";
+  kind: NodeKind | "remainder";
   size: number;
   childCount: number;
   ext?: string;
@@ -31,8 +30,8 @@ export interface WorldNode {
   x1: number;
   y1: number;
   children: WorldNode[] | null;
-  omittedTail?: OmittedTail;
-  /** For a "small" tile: the id of the directory whose sub-threshold files it folds. */
+  remainder?: Remainder;
+  /** For a "remainder" tile: the id of the directory whose sub-threshold children it folds. */
   foldedParentId?: number;
   /** Last frame this node's interior was drawn — drives LRU eviction. */
   touched: number;
@@ -40,8 +39,7 @@ export interface WorldNode {
 
 interface LayoutItem {
   child?: TreeChild;
-  tail?: OmittedTail;
-  small?: FoldedSmall;
+  remainder?: Remainder;
 }
 
 /**
@@ -71,38 +69,25 @@ export function makeRoot(
 
 /**
  * Squarifies one directory level into `node`'s world rect and attaches the child
- * WorldNodes (interiors still unloaded). A capped slice's omitted tail becomes a
- * proportional remainder tile so layout stays stable when the rest never loads.
+ * WorldNodes (interiors still unloaded). The slice's sub-threshold + capped remainder
+ * becomes one proportional aggregate tile (issue 0003) so layout stays stable when the
+ * rest never loads and the remainder can be re-fetched finer on zoom.
  */
-export function layoutInto(
-  node: WorldNode,
-  rows: TreeChild[],
-  omittedTail: OmittedTail | undefined,
-  foldedSmall?: FoldedSmall,
-  minSize = 0,
-): void {
+export function layoutInto(node: WorldNode, rows: TreeChild[], remainder?: Remainder): void {
   const w = node.x1 - node.x0;
   const h = node.y1 - node.y0;
-  node.omittedTail = omittedTail;
+  node.remainder = remainder;
   if (w <= 0 || h <= 0 || node.size <= 0) {
     node.children = [];
     return;
   }
 
   const items: LayoutItem[] = rows.map((child) => ({ child }));
-  if (omittedTail && omittedTail.count > 0 && omittedTail.bytes > 0) items.push({ tail: omittedTail });
-  if (foldedSmall && foldedSmall.count > 0 && foldedSmall.bytes > 0) items.push({ small: foldedSmall });
+  // A zero-byte remainder (only empty dirs/symlinks left) has no treemap area, so skip it.
+  if (remainder && remainder.count > 0 && remainder.bytes > 0) items.push({ remainder });
 
   const root = hierarchy<{ items?: LayoutItem[] } | LayoutItem>({ items }, (d) => ("items" in d ? d.items : undefined))
-    .sum((d) =>
-      "child" in d && d.child
-        ? d.child.size
-        : "tail" in d && d.tail
-          ? d.tail.bytes
-          : "small" in d && d.small
-            ? d.small.bytes
-            : 0,
-    )
+    .sum((d) => ("child" in d && d.child ? d.child.size : "remainder" in d && d.remainder ? d.remainder.bytes : 0))
     .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
 
   const laid = treemap<{ items?: LayoutItem[] } | LayoutItem>()
@@ -115,25 +100,12 @@ export function layoutInto(
   for (const leaf of laid.leaves()) {
     const item = leaf.data as LayoutItem;
     const rect = { x0: node.x0 + leaf.x0, y0: node.y0 + leaf.y0, x1: node.x0 + leaf.x1, y1: node.y0 + leaf.y1 };
-    if (item.tail) {
+    if (item.remainder) {
       children.push({
         id: -1,
-        name: `+${item.tail.count} smaller`,
-        kind: "tail",
-        size: item.tail.bytes,
-        childCount: 0,
-        path: node.path,
-        depth: node.depth + 1,
-        ...rect,
-        children: [],
-        touched: 0,
-      });
-    } else if (item.small) {
-      children.push({
-        id: -2,
-        name: `+${item.small.count} under ${formatBytes(minSize)}`,
-        kind: "small",
-        size: item.small.bytes,
+        name: `+${item.remainder.count} smaller`,
+        kind: "remainder",
+        size: item.remainder.bytes,
         childCount: 0,
         path: node.path,
         depth: node.depth + 1,
