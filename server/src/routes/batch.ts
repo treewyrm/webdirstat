@@ -94,8 +94,7 @@ export const registerBatchRoute: RouteFactory = ({ app, config, store }) => {
 
           const slice = childrenOf(store, frame.id, limit, minSize);
           const entry: TreeBatchNode = { children: slice.rows, childCount: slice.childCount };
-          if (slice.omittedTail) entry.omittedTail = slice.omittedTail;
-          if (slice.foldedSmall) entry.foldedSmall = slice.foldedSmall;
+          if (slice.remainder) entry.remainder = slice.remainder;
           nodes[frame.id] = entry;
           budget -= slice.rows.length;
 

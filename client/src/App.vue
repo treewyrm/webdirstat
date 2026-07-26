@@ -105,8 +105,8 @@ const scopeNotice = ref<string | null>(null);
 const focusChain = shallowRef<Array<{ id: number; name: string; path: string }>>([]);
 const focusChildren = shallowRef<TreeChild[]>([]);
 const focusSize = ref(0);
-/** Remainder past this level's fetch cap, for the list's "… X more" row (feature 0015). */
-const focusOmittedTail = shallowRef<{ count: number; bytes: number } | null>(null);
+/** The focused level's folded/capped remainder, for the list's "… X more" row (feature 0015). */
+const focusRemainder = shallowRef<{ count: number; bytes: number } | null>(null);
 const hoveredNode = shallowRef<WorldNode | null>(null);
 /** Node id of the hovered file-list row, mirrored onto the map as a tile highlight. */
 const highlightedId = ref<number | null>(null);
@@ -225,7 +225,7 @@ async function loadRoot(): Promise<void> {
   seed.value = null;
   focusChain.value = [];
   focusChildren.value = [];
-  focusOmittedTail.value = null;
+  focusRemainder.value = null;
   try {
     seed.value = await fetchTree(rootId, viewRoot.value, { minSize: settings.minSize });
   } catch (error) {
@@ -257,12 +257,12 @@ function onFocus(payload: {
   chain: Array<{ id: number; name: string; path: string }>;
   children: TreeChild[];
   size: number;
-  omittedTail?: { count: number; bytes: number };
+  remainder?: { count: number; bytes: number };
 }): void {
   focusChain.value = payload.chain;
   focusChildren.value = payload.children;
   focusSize.value = payload.size;
-  focusOmittedTail.value = payload.omittedTail ?? null;
+  focusRemainder.value = payload.remainder ?? null;
 }
 
 function flyToChild(child: TreeChild): void {
@@ -365,7 +365,7 @@ function revealResult(result: SearchResult): void {
             v-if="activeTab === 'files'"
             :children="focusChildren"
             :total-size="focusSize"
-            :omitted-tail="focusOmittedTail"
+            :map-remainder="focusRemainder"
             :root-id="selectedRootId"
             :base-path="focusPath"
             @select="flyToChild"

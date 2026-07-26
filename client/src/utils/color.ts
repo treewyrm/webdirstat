@@ -2,7 +2,7 @@ import type { NodeKind } from "@webdirstat/shared";
 
 /** The minimal shape needed to pick a color (satisfied by the map's WorldNode). */
 export interface Colorable {
-  kind: NodeKind | "tail" | "small";
+  kind: NodeKind | "remainder";
   name: string;
   error?: string;
   /** Modification time, for the age color mode. */
@@ -11,8 +11,8 @@ export interface Colorable {
   path?: string;
 }
 
-/** The neutral tone for the "small files" fold tile (feature 0013) — distinct from the tail tile. */
-export const SMALL_TILE_COLOR = "#2c3138";
+/** The neutral tone for the sub-threshold remainder aggregate tile (issue 0003). */
+export const REMAINDER_TILE_COLOR = "#23272f";
 
 /** How tiles are colored: by extension identity (default), modification age, or containing folder. */
 export type ColorMode = "type" | "age" | "folder";
@@ -67,7 +67,7 @@ export function colorFor(node: Colorable): string {
   if (node.kind === "directory") return "#3a3f4b";
   if (node.kind === "symlink") return "#6b6f7a";
   if (node.kind === "other") return "#4a4e58";
-  if (node.kind === "small") return SMALL_TILE_COLOR;
+  if (node.kind === "remainder") return REMAINDER_TILE_COLOR;
 
   return colorForExt(extensionOf(node.name));
 }
@@ -133,7 +133,7 @@ export function colorByFolder(path: string): string {
 
 /**
  * The tile fill for the active color mode. In **age** mode, plain files are colored
- * by mtime; directories/symlinks/other/tail and errored files keep their neutral type
+ * by mtime; directories/symlinks/other/remainder and errored files keep their neutral type
  * tones. In **folder** mode, every non-errored tile is colored by its containing
  * folder. In **type** mode (or with no bounds yet), falls back to `colorFor`.
  */

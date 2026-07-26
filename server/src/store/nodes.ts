@@ -247,40 +247,38 @@ export function resolvePathToNode(
 export interface Children {
   rows: TreeChild[];
   childCount: number;
-  omittedTail?: { count: number; bytes: number };
-  foldedSmall?: { count: number; bytes: number };
+  remainder?: { count: number; bytes: number };
 }
 
 /**
- * A directory's direct children, largest first, capped at `limit`, with the omitted
- * tail summed. When `minSize > 0`, direct **files** below that byte threshold are
- * folded out of the rows into a separate `foldedSmall` aggregate (feature 0013,
- * Model A) — directories are never folded. The two buckets are disjoint by
- * construction: folded files are excluded from the candidate set before the `limit`
- * cap runs, so a file is never counted in both `foldedSmall` and `omittedTail`.
- * The `(parent_id, size DESC)` index serves both the row scan and the tail aggregate.
+ * A directory's direct children at or above `minSize` (any kind), largest first,
+ * capped at `limit`. Everything else — children below the threshold *and* any past the
+ * count cap — collapses into one `remainder` aggregate (issue 0003): the honest
+ * "too small to draw individually" bucket the client renders as a single selectable
+ * tile. The client derives `minSize` per directory from the camera, so the threshold
+ * tracks on-screen tile size and the remainder breaks apart on zoom.
+ *
+ * `minSize = 0` disables the fold (`size >= 0` matches everything), a no-op superset:
+ * then the remainder is purely the count-cap overflow, matching the pre-0003 tail.
+ * The `(parent_id, size DESC)` index serves both the row scan and the aggregate.
  */
 export function childrenOf(store: Store, parentId: number, limit: number, minSize = 0): Children {
   const fold = minSize > 0 ? minSize : 0;
 
-  // `fold = 0` disables the predicate (nothing is `size < 0`), so the query is a
-  // no-op superset identical to the pre-0013 behavior.
   const rows = store.db
     .prepare(
       `SELECT id, name, kind, size, mtime_ms, child_count, ext, error
-       FROM node WHERE parent_id = ? AND NOT (kind = 'file' AND size < ?)
+       FROM node WHERE parent_id = ? AND size >= ?
        ORDER BY size DESC, name ASC LIMIT ?`,
     )
     .all(parentId, fold, limit) as Array<Omit<NodeRow, "generation" | "root_id" | "parent_id">>;
 
+  // Totals over *all* direct children; the remainder is whatever the rows don't cover.
+  // A directory's own size is the sum of its direct children's sizes (aggregates are
+  // precomputed bottom-up), so `b - shownBytes` is exactly the remainder's bytes.
   const agg = store.db
-    .prepare(
-      `SELECT COUNT(*) AS c, COALESCE(SUM(size), 0) AS b,
-              COALESCE(SUM(CASE WHEN kind = 'file' AND size < ? THEN 1 ELSE 0 END), 0) AS fc,
-              COALESCE(SUM(CASE WHEN kind = 'file' AND size < ? THEN size ELSE 0 END), 0) AS fb
-       FROM node WHERE parent_id = ?`,
-    )
-    .get(fold, fold, parentId) as { c: number; b: number; fc: number; fb: number };
+    .prepare("SELECT COUNT(*) AS c, COALESCE(SUM(size), 0) AS b FROM node WHERE parent_id = ?")
+    .get(parentId) as { c: number; b: number };
 
   const children: TreeChild[] = rows.map((r) => ({
     id: r.id,
@@ -293,15 +291,11 @@ export function childrenOf(store: Store, parentId: number, limit: number, minSiz
     ...(r.error != null ? { error: r.error } : {}),
   }));
 
-  // childCount stays the true direct-child total; the fold is a rendering split.
+  // childCount stays the true direct-child total; the fold/cap is a rendering split.
   const result: Children = { rows: children, childCount: agg.c };
 
-  // The candidate set the cap runs over excludes the folded files.
   const shownBytes = children.reduce((sum, c) => sum + c.size, 0);
-  const nonFoldedCount = agg.c - agg.fc;
-  const nonFoldedBytes = agg.b - agg.fb;
-  const omittedCount = nonFoldedCount - children.length;
-  if (omittedCount > 0) result.omittedTail = { count: omittedCount, bytes: nonFoldedBytes - shownBytes };
-  if (agg.fc > 0) result.foldedSmall = { count: agg.fc, bytes: agg.fb };
+  const remainderCount = agg.c - children.length;
+  if (remainderCount > 0) result.remainder = { count: remainderCount, bytes: agg.b - shownBytes };
   return result;
 }

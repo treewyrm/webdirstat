@@ -61,8 +61,7 @@ export const registerTreeRoute: RouteFactory = ({ app, config, store }) => {
         children: children.rows,
         childCount: children.childCount,
       };
-      if ("omittedTail" in children && children.omittedTail) slice.omittedTail = children.omittedTail;
-      if ("foldedSmall" in children && children.foldedSmall) slice.foldedSmall = children.foldedSmall;
+      if (children.remainder) slice.remainder = children.remainder;
       return slice;
     }),
   );

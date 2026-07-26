@@ -57,7 +57,7 @@ export class NotScannedError extends Error {
 export interface FetchTreeOptions {
   limit?: number;
   generation?: number;
-  /** Fold direct files under this many bytes into a `foldedSmall` aggregate (feature 0013). */
+  /** Fold direct children under this many bytes (any kind) into the `remainder` aggregate (issue 0003). */
   minSize?: number;
 }
 

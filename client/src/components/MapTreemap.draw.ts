@@ -5,7 +5,7 @@
 // live camera/settings. The one exception is the cushion sprite, a process-wide cache.
 
 import { zoomIdentity, type ZoomTransform } from "d3-zoom";
-import { fillFor, SMALL_TILE_COLOR, type AgeBounds, type ColorMode } from "../utils/color";
+import { fillFor, REMAINDER_TILE_COLOR, type AgeBounds, type ColorMode } from "../utils/color";
 import type { WorldNode } from "../treemap/layout";
 
 // Camera scale clamp, shared by the zoom behavior's scaleExtent and fly-to targeting.
@@ -155,10 +155,10 @@ export function drawTile(
   node: WorldNode,
   style: TileStyle,
 ): void {
-  if (node.kind === "tail" || node.kind === "small") {
-    // Both synthetic aggregate tiles get a dashed neutral fill; the "small" fold
-    // (feature 0013) uses a distinct tone so it reads apart from the count-cap tail.
-    ctx.fillStyle = node.kind === "small" ? SMALL_TILE_COLOR : "#23272f";
+  if (node.kind === "remainder") {
+    // The sub-threshold aggregate (issue 0003): a dashed neutral fill that reads as
+    // "more, too small to draw" — clickable to reveal, and auto-splits on zoom.
+    ctx.fillStyle = REMAINDER_TILE_COLOR;
     ctx.fillRect(x, y, w, h);
     ctx.strokeStyle = "rgba(255,255,255,0.12)";
     ctx.setLineDash([3, 3]);

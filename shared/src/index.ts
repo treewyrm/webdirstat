@@ -3,7 +3,7 @@ export type {
   ScanRoot,
   TreeChild,
   OmittedTail,
-  FoldedSmall,
+  Remainder,
   TreeSlice,
   TreeBatchRequest,
   TreeBatchQuery,
