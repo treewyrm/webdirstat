@@ -151,7 +151,17 @@ Navigation is **map-style**: the camera is the source of truth, and the "current
 (breadcrumbs + file-list pane) is *derived* from it — the deepest directory whose world rect fully
 contains the viewport. [client/src/components/MapTreemap.vue](client/src/components/MapTreemap.vue)
 owns a `d3-zoom` camera over a fixed world and draws a nested squarified treemap to a **canvas**
-(not DOM). It lays out one directory level at a time into world rects
+(not DOM).
+
+The paint is **collect-then-batch**, not immediate mode (issue 0004): one walk appends geometry
+into reusable flat buffers, then `paintBatch` replays it grouped by state — fills bucketed by
+color, every leaf seam in a single `stroke()`. This matters because Chrome on Windows runs canvas
+2D on Skia **Ganesh over ANGLE/D3D11** (macOS gets Graphite/Metal), where per-draw-call and
+per-state-change CPU cost is much higher, and consecutive `fillRect`s only merge into one GPU draw
+if they share a `fillStyle`. **Don't reintroduce per-tile `fillStyle`/`stroke` calls.** Tile colors
+are cached on the node behind a `colorEpoch`, and tile edges are snapped to device pixels so the
+batched order is provably equivalent to the old per-tile order. `?perf=1` publishes frame timings
+and paint counts on `window.wdsPerf`. It lays out one directory level at a time into world rects
 ([client/src/treemap/layout.ts](client/src/treemap/layout.ts) via `d3-hierarchy`), fetching each
 directory's interior as a **tile** (`POST /api/tree/batch`) only when zoom reveals it — level of
 detail by on-screen size. Client discipline the design requires: debounce to one batch per settled

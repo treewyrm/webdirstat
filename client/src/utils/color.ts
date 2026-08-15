@@ -77,6 +77,14 @@ export function colorFor(node: Colorable): string {
 export const AGE_RAMP: readonly string[] = ["#440154", "#21918c", "#fde725"];
 const AGE_UNKNOWN = "#4a4e58"; // files with no mtime (stat error) — flat neutral
 
+/**
+ * How many discrete stops the age ramp is quantized to. The renderer buckets tiles by fill color
+ * to batch its `fillRect`s, so a continuous ramp (one color per distinct mtime) would leave every
+ * tile in its own bucket. Over the 3-stop viridis ramp, 64 steps is ~3.5 RGB units apart —
+ * below the visible threshold.
+ */
+export const AGE_STEPS = 64;
+
 function lerpHex(a: string, b: string, t: number): string {
   const ar = parseInt(a.slice(1, 3), 16);
   const ag = parseInt(a.slice(3, 5), 16);
@@ -103,7 +111,12 @@ function sampleRamp(stops: readonly string[], t: number): string {
  * Log-scaled on age (now − mtime) — most files cluster recent, a few are ancient —
  * so newest maps to the bright end, oldest to the dark end.
  */
-export function colorByAge(mtimeMs: number | undefined, bounds: AgeBounds, now: number = Date.now()): string {
+export function colorByAge(
+  mtimeMs: number | undefined,
+  bounds: AgeBounds,
+  now: number = Date.now(),
+  steps: number = AGE_STEPS,
+): string {
   if (mtimeMs == null) return AGE_UNKNOWN;
   const ageNewest = Math.max(1, now - bounds.max);
   const ageOldest = Math.max(1, now - bounds.min);
@@ -111,7 +124,12 @@ export function colorByAge(mtimeMs: number | undefined, bounds: AgeBounds, now: 
   const lo = Math.log(ageNewest);
   const hi = Math.log(ageOldest);
   const t = hi > lo ? (hi - Math.log(age)) / (hi - lo) : 1; // 1 = newest → bright end
-  return sampleRamp(AGE_RAMP, t);
+  const clamped = Math.max(0, Math.min(1, t));
+  // Snap to a fixed number of stops so the renderer can bucket tiles by color. Continuous ages
+  // would yield one distinct color per distinct mtime, which defeats the batching entirely.
+  // Endpoints are exact (0 → 0, 1 → 1), so the ramp's ends still map to the ramp's end colors.
+  const quantized = Math.round(clamped * (steps - 1)) / (steps - 1);
+  return sampleRamp(AGE_RAMP, quantized);
 }
 
 /** The root-relative path of the folder that directly contains `path` ("" is the root). */

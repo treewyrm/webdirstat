@@ -35,6 +35,15 @@ export interface WorldNode {
   foldedParentId?: number;
   /** Last frame this node's interior was drawn — drives LRU eviction. */
   touched: number;
+  /**
+   * Cached fill-color bucket key, valid only while `fillEpoch` matches the renderer's current
+   * color epoch. Filled lazily by the draw loop, never here: the color depends on display settings
+   * and on age bounds that widen as more tiles load, so computing it at layout time would bake in
+   * a stale value. A freshly laid-out node leaves both undefined, which never matches an epoch
+   * counter, so it recomputes on first draw.
+   */
+  fillKey?: number;
+  fillEpoch?: number;
 }
 
 interface LayoutItem {

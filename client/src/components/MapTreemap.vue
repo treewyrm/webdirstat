@@ -4,18 +4,25 @@ import { select } from "d3-selection";
 import { zoom, zoomIdentity, type D3ZoomEvent, type ZoomBehavior, type ZoomTransform } from "d3-zoom";
 import type { TreeBatchNode, TreeChild, TreeSlice } from "@webdirstat/shared";
 import { fetchTreeBatch } from "../api";
-import { type AgeBounds } from "../utils/color";
+import { fillFor, type AgeBounds, type ColorMode } from "../utils/color";
 import { useDisplaySettings } from "../composables/useDisplaySettings";
 import { useSelection } from "../composables/useSelection";
 import type { TargetMode, Tool } from "./TileToolbar.vue";
 import { indexById, layoutInto, makeRoot, type WorldNode } from "../treemap/layout";
 import {
+  batch,
   chunk,
-  drawDirFrame,
-  drawShimmer,
-  drawTile,
+  keyForColor,
+  LABEL_FONT,
+  LABEL_MIN_H,
+  LABEL_MIN_W,
   MAX_SCALE,
   MIN_SCALE,
+  paintBatch,
+  paintStats,
+  pushFill,
+  resetColorTable,
+  snap,
   targetTransformFor,
 } from "./MapTreemap.draw";
 
@@ -67,9 +74,14 @@ const FILES_MARQUEE_CAP = 500;
 // LOD + interaction tuning.
 // One budget constant (issue 0003): a tile smaller than this on either side isn't worth
 // its own rectangle. It gates both directory expansion *and* the camera-derived fold
-// threshold, so every individually-drawn tile is at least ~this big on screen and the
-// live tile count is bounded by canvasArea / MIN_TILE_PX^2.
+// threshold. Note the bound it implies — live tile count <= canvasArea / MIN_TILE_PX^2 — only
+// holds when the `screenBudget` display setting is ON, and that ships OFF (see issue 0003). With
+// it off a directory shows every child up to BATCH_LIMIT regardless of on-screen size, which is
+// why the draw path has to defend itself with MIN_DRAW_PX below (issue 0004).
 const MIN_TILE_PX = 16;
+// Smallest drawn tile, in *device* pixels. Anything below this cannot be told apart from its
+// neighbours, so it is dropped and the enclosing directory's backing fill shows instead.
+const MIN_DRAW_PX = 1;
 const PLAN_DEBOUNCE = 120;
 const FLY_MS = 450;
 const FLY_COVER = 1.03; // descend fills the viewport with the target (folder ⊇ viewport) so it becomes the current folder
@@ -95,6 +107,10 @@ let cw = 0;
 let ch = 0;
 let dpr = 1;
 let frame = 0;
+// Cached once in onMounted: `getContext` re-validates its arguments and does a map lookup, and
+// the old code called it every frame. `measure()` reassigns `canvas.width`, which resets context
+// *state* but not the context *object*, and `draw()` re-applies `setTransform`, so this is safe.
+let ctx2d: CanvasRenderingContext2D | null = null;
 
 // Running [oldest, newest] mtime across every tile the client has laid out, which
 // normalises the age color ramp (feature 0011). Widens as more tiles load; the map
@@ -135,6 +151,7 @@ let dangerColor = "#e5484d";
 
 onMounted(() => {
   const canvas = canvasRef.value!;
+  ctx2d = canvas.getContext("2d");
   measure();
   const styles = getComputedStyle(canvas);
   accentColor = styles.getPropertyValue("--accent").trim() || accentColor;
@@ -152,7 +169,10 @@ onMounted(() => {
     .on("zoom", onZoom);
   select(canvas).call(zoomBehavior);
   canvas.addEventListener("mousemove", onMouseMove);
-  canvas.addEventListener("mouseleave", () => emit("hover", null));
+  canvas.addEventListener("mouseleave", () => {
+    lastHover = null; // so re-entering onto the same tile emits again
+    emit("hover", null);
+  });
   canvas.addEventListener("mousedown", onMarqueeDown);
   canvas.addEventListener("click", onClick);
   window.addEventListener("mousemove", onMarqueeMove);
@@ -215,6 +235,7 @@ watch(
 watch(
   () => settings.colorMode,
   () => {
+    bumpColorEpoch(); // every tile's cached fill is now wrong
     emit("agebounds", ageBounds());
     scheduleDraw();
   },
@@ -235,7 +256,11 @@ function noteAgeBounds(rows: TreeChild[]): void {
   }
   if (changed) {
     emit("agebounds", ageBounds());
-    if (settings.colorMode === "age") scheduleDraw();
+    // Only the age ramp is normalised by these bounds, so only that mode's cached fills go stale.
+    if (settings.colorMode === "age") {
+      bumpColorEpoch();
+      scheduleDraw();
+    }
   }
 }
 
@@ -314,19 +339,117 @@ function scheduleDraw(): void {
   });
 }
 
+// Frame-invariant color settings, read once per draw instead of once per tile. The old loop
+// allocated a fresh style object *and* a fresh ageBounds() object per leaf and read two Vue reactive
+// proxies per leaf; at tens of thousands of tiles that was millions of short-lived objects a
+// second, a GC driver independent of the canvas cost.
+let drawMode: ColorMode = "type";
+let drawBounds: AgeBounds | null = null;
+let drawShaded = false;
+/**
+ * Smallest tile worth drawing, in CSS px — one *device* pixel, so it adapts to the display. The
+ * old fixed 0.4 CSS px meant a retina display culled at 0.8 device px while a 1x display drew
+ * tiles at 40% of a pixel, i.e. the machines with the slower canvas backend also drew the most
+ * invisible tiles. Tile count scales as 1/cutoff^2, so 0.4 -> 1.0 at dpr 1 is a ~6x reduction.
+ */
+let cutoff = 1;
+
+/**
+ * Bumped whenever the inputs to a tile's color change, invalidating every cached `fillKey`
+ * without touching the tree. Nodes compare their `fillEpoch` against this.
+ */
+let colorEpoch = 1;
+function bumpColorEpoch(): void {
+  colorEpoch++;
+  resetColorTable();
+}
+
+/**
+ * The interned color-bucket key for a node, recomputed only when the epoch moved. This is what
+ * removes `fillFor`'s per-tile string building — 2 to 8 short-lived strings per tile per frame
+ * depending on color mode — from the hot loop.
+ */
+function fillKeyOf(node: WorldNode): number {
+  if (node.fillEpoch !== colorEpoch) {
+    node.fillKey = keyForColor(fillFor(node, drawMode, drawBounds));
+    node.fillEpoch = colorEpoch;
+  }
+  return node.fillKey!;
+}
+
+/**
+ * Frame profiling, opt-in via `?perf=1` or `localStorage["wds.perf"]`. Deliberately not gated on
+ * DEV: the point is to measure a *production* build on the machine that is actually slow. Off, it
+ * costs one boolean test per frame. On, it keeps a rolling window and publishes mean/p95 plus the
+ * paint counts on `window.wdsPerf` — read it from the console rather than rendering it, so the
+ * measurement never includes a Vue re-render of its own readout.
+ */
+const perf = (() => {
+  try {
+    return new URLSearchParams(location.search).has("perf") || localStorage.getItem("wds.perf") === "1";
+  } catch {
+    return false;
+  }
+})();
+const perfWalk: number[] = [];
+const perfPaint: number[] = [];
+const PERF_WINDOW = 120;
+
+function notePerf(walkMs: number, paintMs: number): void {
+  if (perfWalk.length >= PERF_WINDOW) {
+    perfWalk.shift();
+    perfPaint.shift();
+  }
+  perfWalk.push(walkMs);
+  perfPaint.push(paintMs);
+  const stat = (xs: number[]) => {
+    const sorted = [...xs].sort((a, b) => a - b);
+    return {
+      mean: +(xs.reduce((s, v) => s + v, 0) / xs.length).toFixed(3),
+      p95: +(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? 0).toFixed(3),
+    };
+  };
+  (window as unknown as Record<string, unknown>).wdsPerf = {
+    frames: perfWalk.length,
+    walk: stat(perfWalk),
+    paint: stat(perfPaint),
+    ...paintStats,
+  };
+}
+
 function draw(): void {
-  const canvas = canvasRef.value;
-  const ctx = canvas?.getContext("2d");
+  const ctx = ctx2d;
   if (!ctx || !worldRoot) return;
+
+  drawMode = settings.colorMode;
+  drawBounds = ageBounds();
+  drawShaded = settings.shaded;
+  cutoff = MIN_DRAW_PX / dpr;
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cw, ch);
+  // Set once per frame rather than per label: assigning `font` re-parses the CSS font shorthand,
+  // and the save/restore around each label's clip preserves it.
+  ctx.font = LABEL_FONT;
   frame++;
   drewShimmer = false;
 
-  drawNode(ctx, worldRoot);
+  if (!perf) {
+    batch.reset();
+    collect(worldRoot);
+    paintBatch(ctx, dpr);
+  } else {
+    const t0 = performance.now();
+    batch.reset();
+    collect(worldRoot);
+    const t1 = performance.now();
+    paintBatch(ctx, dpr);
+    notePerf(t1 - t0, performance.now() - t1);
+  }
 
-  drawSelectionWash(ctx, worldRoot, false);
+  // With nothing marked the wash has nothing to paint, so skip its tree walk entirely — this is
+  // the default case for most sessions.
+  if (markedPaths.size > 0) drawSelectionWash(ctx, worldRoot, false);
   if (marquee) drawMarquee(ctx);
 
   if (props.highlightId != null) drawHighlight(ctx, props.highlightId);
@@ -335,7 +458,12 @@ function draw(): void {
   if (drewShimmer) scheduleDraw();
 }
 
-/** Screen rect of a world node under the current camera, or null if fully off-screen. */
+/**
+ * Screen rect of a world node under the current camera, or null if fully off-screen. Writes into
+ * a shared scratch object rather than allocating — callers use the result immediately and never
+ * retain it, so there is only ever one live rect at a time.
+ */
+const rectScratch = { x: 0, y: 0, w: 0, h: 0 };
 function screenRect(node: WorldNode): { x: number; y: number; w: number; h: number } | null {
   const { k, x, y } = transform;
   const sx0 = k * node.x0 + x;
@@ -343,7 +471,11 @@ function screenRect(node: WorldNode): { x: number; y: number; w: number; h: numb
   const w = k * (node.x1 - node.x0);
   const h = k * (node.y1 - node.y0);
   if (sx0 + w < 0 || sy0 + h < 0 || sx0 > cw || sy0 > ch) return null;
-  return { x: sx0, y: sy0, w, h };
+  rectScratch.x = sx0;
+  rectScratch.y = sy0;
+  rectScratch.w = w;
+  rectScratch.h = h;
+  return rectScratch;
 }
 
 /**
@@ -354,6 +486,18 @@ function screenRect(node: WorldNode): { x: number; y: number; w: number; h: numb
  * the list→map highlight (feature 0012) rather than a DOM layer.
  */
 function drawSelectionWash(ctx: CanvasRenderingContext2D, node: WorldNode, underMark: boolean): void {
+  // Off-screen subtrees can't contribute a visible wash, and a child's rect is always contained
+  // in its parent's, so the whole subtree is safely skipped. Without this the wash walked *every*
+  // laid-out node each frame (up to LOAD_CAP x BATCH_LIMIT) regardless of the viewport.
+  const { k, x, y } = transform;
+  if (
+    k * node.x1 + x < 0 ||
+    k * node.y1 + y < 0 ||
+    k * node.x0 + x > cw ||
+    k * node.y0 + y > ch
+  ) {
+    return;
+  }
   const marked = underMark || (node.kind !== "remainder" && markedPaths.has(node.path));
   if (marked) {
     const rect = screenRect(node);
@@ -431,16 +575,26 @@ function drawHighlight(ctx: CanvasRenderingContext2D, id: number): void {
   ctx.restore();
 }
 
-function drawNode(ctx: CanvasRenderingContext2D, node: WorldNode): void {
+/**
+ * Walks the visible world tree once, appending geometry into the frame buffers instead of
+ * painting. `paintBatch` then replays it grouped by state, so consecutive fills share a
+ * `fillStyle` and Skia can merge them — the old immediate-mode loop alternated
+ * fillStyle/fillRect/beginPath/stroke on every single tile, which defeats that batcher.
+ */
+function collect(node: WorldNode): void {
   const { k, x, y } = transform;
-  const sx0 = k * node.x0 + x;
-  const sy0 = k * node.y0 + y;
-  const sx1 = k * node.x1 + x;
-  const sy1 = k * node.y1 + y;
-  if (sx1 < 0 || sy1 < 0 || sx0 > cw || sy0 > ch) return; // off-screen
-  const w = sx1 - sx0;
-  const h = sy1 - sy0;
-  if (w < 0.4 || h < 0.4) return;
+  const rx0 = k * node.x0 + x;
+  const ry0 = k * node.y0 + y;
+  const rx1 = k * node.x1 + x;
+  const ry1 = k * node.y1 + y;
+  if (rx1 < 0 || ry1 < 0 || rx0 > cw || ry0 > ch) return; // off-screen
+  if (rx1 - rx0 < cutoff || ry1 - ry0 < cutoff) return; // smaller than one device pixel
+
+  // Snap edges (never widths) so abutting tiles share an exact boundary — see `snap`.
+  const sx0 = snap(rx0, dpr);
+  const sy0 = snap(ry0, dpr);
+  const w = snap(rx1, dpr) - sx0;
+  const h = snap(ry1, dpr) - sy0;
 
   const expandable = node.kind === "directory" && node.childCount > 0;
   const bigEnough = w > MIN_TILE_PX && h > MIN_TILE_PX;
@@ -449,20 +603,53 @@ function drawNode(ctx: CanvasRenderingContext2D, node: WorldNode): void {
     node.touched = frame;
     if (node.children === null) {
       drewShimmer = true;
-      drawShimmer(ctx, sx0, sy0, w, h, node);
+      batch.shimmers.push(sx0, sy0, w, h);
+      batch.shimmerNodes.push(node);
       return;
     }
-    for (const child of node.children) drawNode(ctx, child);
-    drawDirFrame(ctx, sx0, sy0, w, h, node, dpr);
+    // An expanded directory paints no fill of its own — its children tile it exactly. So any child
+    // we skip punches a hole through to the page background. Reserve a backing rect here (keeping
+    // it ahead of the children in paint order) and commit it only if something actually gets
+    // dropped, so the common case costs nothing. An empty `children` on a non-empty directory is
+    // the same hole: `layoutInto` yields [] when the directory's total size is 0.
+    const slot = batch.backings.push(sx0, sy0, w, h);
+    batch.backingKeys[slot] = fillKeyOf(node);
+    let culled = node.children.length === 0;
+
+    // Children are area-descending (layoutInto sorts by size and squarify is area-exact), so the
+    // first child under the pixel budget proves every later one is too — `break`, don't `continue`.
+    // This is what makes the sub-pixel tail free rather than merely cheap. The test must be on
+    // *area*: w/h alone isn't monotone, since a sliver can be wide but tiny.
+    const minArea = cutoff * cutoff;
+    const k2 = k * k;
+    for (const child of node.children) {
+      if ((child.x1 - child.x0) * (child.y1 - child.y0) * k2 < minArea) {
+        culled = true;
+        break;
+      }
+      collect(child);
+    }
+    if (!culled) batch.backings.blank(slot);
+
+    batch.dirFrames.push(sx0, sy0, w, h);
+    batch.dirNodes.push(node);
     return;
   }
 
-  drawTile(ctx, sx0, sy0, w, h, node, {
-    colorMode: settings.colorMode,
-    ageBounds: ageBounds(),
-    shaded: settings.shaded,
-    dpr,
-  });
+  // --- leaf ---
+  if (node.kind === "remainder") {
+    batch.remainders.push(sx0, sy0, w, h);
+  } else {
+    pushFill(fillKeyOf(node), sx0, sy0, w, h);
+    if (w > 3 && h > 3) {
+      if (drawShaded) batch.cushions.push(sx0, sy0, w, h);
+      batch.borders.push(sx0, sy0, w, h);
+    }
+  }
+  if (w >= LABEL_MIN_W && h >= LABEL_MIN_H) {
+    batch.labels.push(sx0, sy0, w, h);
+    batch.labelNodes.push(node);
+  }
 }
 
 // --- lazy tile fetching ---
@@ -697,8 +884,19 @@ function enclosingDir(chain: WorldNode[]): WorldNode | null {
   return null;
 }
 
+/**
+ * Last node handed to `@hover`. Mousemove fires throughout every d3-zoom pan (and a mouse polling
+ * at 500-1000 Hz produces far more events than a trackpad drag), and each emit re-renders App's
+ * root template for the tooltip. Emitting only on a real change makes a pan cost one hit-test per
+ * event and no Vue work at all.
+ */
+let lastHover: WorldNode | null = null;
+
 function onMouseMove(event: MouseEvent): void {
-  emit("hover", nodeAtEvent(event));
+  const node = nodeAtEvent(event);
+  if (node === lastHover) return;
+  lastHover = node;
+  emit("hover", node);
 }
 
 /**
